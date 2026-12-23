@@ -93,6 +93,32 @@ src/
         └── application-test.yaml
 ```
 
+### Alternative: Domain-Wise (Package-by-Feature) Structure
+
+For larger or multi-domain services, keep shared cross-cutting infrastructure at the root and group each business domain under `domains/<domain>/` so controllers, DTOs, entities, repositories, and services for a feature stay co-located:
+
+```text
+src/main/java/com/<org>/<product>/<service>/
+├── <Service>Application.java
+├── client/                                    # Outbound HTTP clients (RestClientFactory, RequestInterceptor, <downstream>/)
+├── config/                                    # AppConfig, AppConstants, AppProperties
+├── dto/core/                                  # Shared response wrappers (PaginatedResponse, SimpleResponse)
+├── exception/                                 # Custom exceptions, ApiErrorCode, ApiErrorResponse, @RestControllerAdvice handlers
+├── helper/                                    # Stateless helpers, JPA AttributeConverters
+├── scheduler/                                 # Cross-domain @Scheduled jobs
+├── security/                                  # SecurityConfig, JWT filter, AuthContext, AuthProvider
+└── domains/
+    └── <domain>/                              # e.g., orders/, users/, billing/
+        ├── controller/                        # <Domain>Controller.java (+ optional internal/)
+        ├── dto/                               # <Domain>CreateRequest, <Domain>UpdateRequest, <Domain>DetailResponse
+        ├── entity/                            # JPA @Entity classes for this domain
+        ├── enums/                             # Domain-specific enums
+        ├── repository/                        # Spring Data JPA repositories for this domain
+        └── service/                           # <Domain>Service.java + impl/<Domain>ServiceImpl.java
+```
+
+> **When to choose which:** Use the **layer-first** layout for small, single-domain microservices, and the **domain-wise (`domains/<domain>/`)** layout when a service owns multiple distinct business domains.
+
 ---
 
 ## 3. Lombok & Builder Conventions (Mandatory)
@@ -286,10 +312,12 @@ public class ItemController {
     @GetMapping
     @Operation(summary = "List items")
     public ResponseEntity<PaginatedResponse<ItemDetailResponse>> listItems(
-            @RequestParam(defaultValue = "0") int page,
-            @RequestParam(defaultValue = "20") int size) {
+            @RequestParam(defaultValue = "1") int page,
+            @RequestParam(defaultValue = "20") int limit) {
         AuthContext ctx = authProvider.get();
-        Pageable pageable = PageRequest.of(page, size, Sort.by(Sort.Direction.DESC, "createdAt"));
+        int safePage = Math.max(0, page - 1);
+        int safeLimit = Math.min(100, Math.max(1, limit));
+        Pageable pageable = PageRequest.of(safePage, safeLimit, Sort.by(Sort.Direction.DESC, "createdAt"));
         return ResponseEntity.ok(itemService.listItems(ctx.getUserTenantId(), pageable));
     }
 }
