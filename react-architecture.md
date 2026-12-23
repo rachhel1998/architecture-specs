@@ -135,7 +135,287 @@ Each backend domain has two paired files:
 
 ### Infrastructure & Types (`src/lib/` & `src/types/`)
 - `src/lib/` holds client singletons (`api.ts`, `auth.client.ts`, `query.client.ts`), Zod-validated `env.ts` (never read `import.meta.env` directly outside `env.ts`), `constants.ts`, and pure utilities (`utils.ts`).
-- `src/types/index.ts` holds only cross-domain shared interfaces (e.g., `PaginatedResponse<T>`). Domain-specific API types belong in `src/queries/<domain>.api.ts`.
+- `src/types/index.ts` holds only cross-domain shared interfaces (e.g., `PaginatedResponse<T>`, `ApiErrorResponse`, `ApiErrorCode`, `ErrorDetails`). Domain-specific API types belong in `src/queries/<domain>.api.ts`.
+
+### API Client & Error Normalization (`src/lib/api.ts`)
+- Centralize the Axios instance (`api`), `ApiError` class, and `getApiErrorMessage` helper in `src/lib/api.ts`.
+- The response interceptor normalizes all failures—structured backend domain errors (`{ code, message, details? }`), raw HTTP status errors, and network/timeout failures—into `ApiError` instances.
+- Always use `getApiErrorMessage(error)` in mutation `onError` handlers and UI error states instead of manually inspecting Axios errors.
+
+```ts
+import axios, { AxiosError, type AxiosResponse } from "axios";
+import type { ApiErrorResponse, ApiErrorCode, ErrorDetails } from "@/types";
+import { API_BASE_URL } from "@/lib/constants";
+
+/**
+ * Standardized Frontend API Error class.
+ * Automatically parsed from backend Express domain error responses:
+ * {
+ *   code: "BUSINESS_RULE" | "RECORD_NOT_FOUND" | "VALIDATION_ERROR" | ...,
+ *   message: string,
+ *   details?: Record<string, string>
+ * }
+ */
+export class ApiError extends Error implements ApiErrorResponse {
+  readonly code: ApiErrorCode;
+  readonly details?: ErrorDetails;
+  readonly status?: number;
+  readonly response?: AxiosResponse<ApiErrorResponse>;
+  readonly isNetworkError: boolean;
+
+  constructor(
+    payload: ApiErrorResponse,
+    status?: number,
+    response?: AxiosResponse<ApiErrorResponse>,
+    isNetworkError = false,
+  ) {
+    super(payload.message);
+    this.name = "ApiError";
+    this.code = payload.code;
+    this.details = payload.details;
+    this.status = status;
+    this.response = response;
+    this.isNetworkError = isNetworkError;
+
+    // Preserve prototype chain for instanceof checks
+    Object.setPrototypeOf(this, ApiError.prototype);
+  }
+
+  /**
+   * Formats all validation or field errors into a readable summary string:
+   * "field1: message1, field2: message2"
+   */
+  get formattedDetails(): string | undefined {
+    if (!this.details || Object.keys(this.details).length === 0) {
+      return undefined;
+    }
+    return Object.entries(this.details)
+      .map(([field, msg]) => `${field}: ${msg}`)
+      .join(", ");
+  }
+}
+
+/**
+ * Extracts a user-friendly error message from any caught error.
+ */
+export function getApiErrorMessage(
+  error: unknown,
+  fallback = "An unexpected error occurred",
+): string {
+  if (error instanceof ApiError) {
+    if (error.details && Object.keys(error.details).length > 0) {
+      return `${error.message} (${error.formattedDetails})`;
+    }
+    return error.message;
+  }
+
+  if (axios.isAxiosError(error)) {
+    const data = error.response?.data as Partial<ApiErrorResponse> | undefined;
+    if (data?.message) {
+      return data.message;
+    }
+    if (error.response?.status === 401) {
+      return "Authentication required. Please sign in.";
+    }
+    if (error.response?.status === 403) {
+      return "Access denied. You do not have permission.";
+    }
+    if (error.response?.status === 404) {
+      return "The requested resource could not be found.";
+    }
+    if (error.response?.status && error.response.status >= 500) {
+      return "Internal server error. Please try again later.";
+    }
+    if (!error.response) {
+      return "Could not connect to the backend API. Please make sure the server is running.";
+    }
+    return error.message || fallback;
+  }
+
+  if (error instanceof Error) {
+    return error.message || fallback;
+  }
+
+  return fallback;
+}
+
+export const api = axios.create({
+  baseURL: `${API_BASE_URL}/api`,
+  headers: {
+    "Content-Type": "application/json",
+  },
+  withCredentials: true,
+  timeout: 10000,
+});
+
+// Response interceptor for automatic error extraction & normalization
+api.interceptors.response.use(
+  (response) => response,
+  (error: AxiosError<ApiErrorResponse>) => {
+    // 1. Structured backend error response: { code, message, details? }
+    if (error.response?.data && typeof error.response.data === "object") {
+      const data = error.response.data;
+      if (typeof data.code === "string" && typeof data.message === "string") {
+        return Promise.reject(
+          new ApiError(
+            {
+              code: data.code,
+              message: data.message,
+              details: data.details,
+            },
+            error.response.status,
+            error.response,
+            false,
+          ),
+        );
+      }
+    }
+
+    // 2. HTTP status error without structured body
+    if (error.response) {
+      const status = error.response.status;
+      let code: ApiErrorCode = "UNKNOWN_ERROR";
+      let message = "An error occurred";
+
+      if (status === 401) {
+        code = "UNAUTHORIZED";
+        message = "Authentication required. Please sign in.";
+      } else if (status === 403) {
+        code = "FORBIDDEN";
+        message = "Access denied. You do not have administrator permission.";
+      } else if (status === 404) {
+        code = "RECORD_NOT_FOUND";
+        message = "The requested resource could not be found.";
+      } else if (status >= 500) {
+        code = "UNKNOWN_ERROR";
+        message =
+          "Internal server error. Please verify the database connection.";
+      } else {
+        code = "INVALID_REQUEST";
+        message =
+          error.response.statusText || error.message || "Request failed";
+      }
+
+      return Promise.reject(
+        new ApiError({ code, message }, status, error.response, false),
+      );
+    }
+
+    // 3. Network or connection failure (backend offline or timeout)
+    const isTimeout = error.code === "ECONNABORTED";
+    const message = isTimeout
+      ? "Request timed out. Please check your network connection."
+      : "Could not connect to the backend API. Please make sure the server is running.";
+
+    return Promise.reject(
+      new ApiError(
+        {
+          code: "UNKNOWN_ERROR",
+          message,
+        },
+        undefined,
+        undefined,
+        true,
+      ),
+    );
+  },
+);
+```
+
+### Shared Utilities (`src/lib/utils.ts`)
+- Centralize small, stateless cross-app helpers in `src/lib/utils.ts` rather than creating a separate `src/utils/` directory:
+  - **`cn(...inputs: ClassValue[])`**: Tailwind class merger (`twMerge(clsx(inputs))`).
+  - **`copyToClipboard(text, successMessage?)`**: Copies text via `navigator.clipboard` with `sonner` toast feedback.
+  - **`formatDate(dateInput, options?)`**: Safe date formatting (`"MMM D, YYYY"` with optional `includeTime` and `fallback`) so invalid/null dates never throw in UI components.
+  - **`getInitials(value?, fallback?)`**: Extracts 1–2 uppercase initials from a label or identifier (e.g., `getInitials(name || email)`) for avatar fallbacks.
+  - **`resolveFileUrl(url?)`**: Passes through absolute (`http://`, `https://`), `data:`, and `blob:` URLs, and prefixes relative backend asset paths with `API_BASE_URL`.
+  - Thin domain-specific formatting/URL wrappers (e.g., `formatMemberSince`, `getReferralLink`) can also live here when reused across portals.
+
+```ts
+import { clsx, type ClassValue } from "clsx";
+import { twMerge } from "tailwind-merge";
+import { toast } from "sonner";
+import { API_BASE_URL } from "@/lib/constants";
+
+export function cn(...inputs: ClassValue[]) {
+  return twMerge(clsx(inputs));
+}
+
+export async function copyToClipboard(
+  text: string,
+  successMessage = "Copied to clipboard",
+): Promise<void> {
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    if (successMessage) {
+      toast.success(successMessage);
+    }
+  } catch {
+    toast.error("Failed to copy to clipboard");
+  }
+}
+
+export function formatDate(
+  dateInput?: Date | string | null,
+  options?: { includeTime?: boolean; fallback?: string },
+): string {
+  const fallback = options?.fallback ?? "—";
+  if (!dateInput) return fallback;
+  try {
+    const d = new Date(dateInput);
+    if (isNaN(d.getTime())) return fallback;
+    if (options?.includeTime) {
+      return d.toLocaleDateString("en-US", {
+        month: "short",
+        day: "numeric",
+        year: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+    }
+    return d.toLocaleDateString("en-US", {
+      month: "short",
+      day: "numeric",
+      year: "numeric",
+    });
+  } catch {
+    return fallback;
+  }
+}
+
+export function getInitials(
+  value?: string | null,
+  fallback = "?",
+): string {
+  const trimmed = value?.trim();
+  if (!trimmed) return fallback.toUpperCase();
+
+  const parts = trimmed.split(/\s+/);
+  if (parts.length >= 2) {
+    return parts
+      .slice(0, 2)
+      .map((part) => part[0])
+      .join("")
+      .toUpperCase();
+  }
+
+  return trimmed.slice(0, 2).toUpperCase();
+}
+
+export function resolveFileUrl(url?: string | null): string {
+  if (!url) return "";
+  if (
+    url.startsWith("http://") ||
+    url.startsWith("https://") ||
+    url.startsWith("data:") ||
+    url.startsWith("blob:")
+  ) {
+    return url;
+  }
+  return `${API_BASE_URL}${url.startsWith("/") ? "" : "/"}${url}`;
+}
+```
 
 ### Testing
 - Co-locate unit and component tests alongside the source file they test (`<name>.test.ts` / `<Name>.test.tsx`) rather than in a separate top-level `tests/` directory.
