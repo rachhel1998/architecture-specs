@@ -14,6 +14,7 @@ A reusable Spring Boot + PostgreSQL + Flyway + Spring Security microservice arch
 - **Auth:** Stateless JWT / service-to-service token filter populating an immutable `AuthContext`
 - **Mapping:** Explicit builder-based mapping (or `ModelMapper` with `MatchingStrategies.STRICT` where appropriate)
 - **Primary Keys:** `UUID` (`@GeneratedValue(strategy = GenerationType.UUID)`)
+- **Timestamps:** Always use `java.time.Instant` (UTC, mapped to `TIMESTAMPTZ` in PostgreSQL) for database columns and entity fields — never `LocalDateTime` or `java.util.Date`.
 
 ---
 
@@ -139,6 +140,8 @@ Always prefer **Lombok** and the **Builder pattern** over manual constructors, s
 ## 4. Layer-by-Layer Patterns & Code Snippets
 
 ### 4.1 Entity Layer (`entity/`)
+
+- Always use `java.time.Instant` for timestamp fields (`createdAt`, `updatedAt`, etc.) backed by `TIMESTAMPTZ` columns in PostgreSQL Flyway migrations.
 
 ```java
 package com.example.service.entity;
@@ -440,7 +443,7 @@ public class ApiErrorResponse {
     private String traceId = Optional.ofNullable(MDC.get("TRACE_ID")).orElse("N/A");
 
     @Builder.Default
-    private LocalDateTime timestamp = LocalDateTime.now(ZoneOffset.UTC);
+    private Instant timestamp = Instant.now();
 
     private Map<String, String> details;
 }
